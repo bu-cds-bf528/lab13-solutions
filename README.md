@@ -173,17 +173,22 @@ You will receive:
 Record the choices made in each run, from the Cell Ranger commands and the two
 analyses.
 
-| Choice | Default run | Re-run | Where the value came from (default, tutorial, authors, reasoning) |
+## Decision log
+
+Record the choices made in each run, from the Cell Ranger commands and the two
+analyses.
+
+| Choice | Default run | Re-run | Where the value came from |
 | --- | --- | --- | --- |
-| Cell calling (Cell Ranger) |  |  |  |
-| Intronic reads counted? |  |  |  |
-| Minimum genes per cell |  |  |  |
-| Maximum counts per cell |  |  |  |
-| Mitochondrial cutoff |  |  |  |
-| Normalization |  |  |  |
-| Number of PCs |  |  |  |
-| Clustering resolution |  |  |  |
-| Annotation method and reference |  |  |  |
+| Cell calling (Cell Ranger) | Cell Ranger's default cell caller | `--force-cells 8000` | Default; re-run: reasoning (the default appeared to miss low-UMI cells) |
+| Intronic reads counted? | No | Yes (`--include-introns`) | Reasoning |
+| Minimum genes per cell | > 100 | > 100 | Reasoning (permissive, to keep low-RNA cells such as neutrophils) |
+| Maximum counts per cell | < 40,000 | < 40,000 | Reasoning (permissive) |
+| Mitochondrial cutoff | < 25% | None | Default run: reasoning (permissive); re-run: removed |
+| Normalization | LogNormalize, scale factor 10,000; 2,000 variable genes | Same | Default (Seurat tutorial) |
+| Number of PCs | 50 | 50 | Reasoning (from the elbow plot) |
+| Clustering resolution | Seurat default (0.8) | Same | Default |
+| Annotation method and reference | SingleR, MonacoImmuneData, broad labels (`label.main`) | Same, plus fine labels (`label.fine`) | Reference chosen for immune cells |
 
 After Part 3: which choice had the largest effect on the cell types you found? Why?
 
