@@ -236,11 +236,11 @@ Fill in the composition of each run, using the SingleR labels:
 
 | Cell type | Default run | Re-run |
 | --- | --- | --- |
-| Neutrophils |  |  |
-| T cells |  |  |
-| B cells |  |  |
-| NK cells |  |  |
-| Monocytes |  |  |
+| Neutrophils | 210 | 3587 |
+| T cells | ~300  | ~300  |
+| B cells | 37 | 37 |
+| NK cells | 32 | 33  |
+| Monocytes | 248 | 247 |
 | Other |  |  |
 
 1. Is the missing population back? How does the composition compare with what
