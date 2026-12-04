@@ -1,0 +1,129 @@
+---
+title: "snRNAseq_vs_scRNAseq"
+output: html_document
+---
+
+```{r load}
+library(Seurat)
+library(data.table)
+
+# Read the compressed count matrix
+df <- fread("GSE119531_Healthy.combined.dge.txt.gz")
+
+# Extract gene names (assuming the first column contains genes)
+genes <- df[[1]]
+
+# Convert remaining columns to a matrix and assign gene row names
+counts_mat <- as.matrix(df[, -1])
+rownames(counts_mat) <- make.unique(genes)
+
+# Create the Seurat object
+seurat_obj <- CreateSeuratObject(counts = counts_mat, project = "MyProject")
+```
+
+```{r add-cell-types}
+# Read the authors' cell-type labels. Change the file name to match GEO.
+labels <- fread("GSE119531_Healthy.combined.cell.annotation.txt.gz")
+head(labels)
+
+# Change these to the label file's column names
+barcode_col <- names(labels)[1]
+label_col   <- names(labels)[2]
+
+# The label file writes the 10x prefix as "sNuc-10x_"; the counts use "sNuc.10x_"
+labels[[barcode_col]] <- sub("^sNuc-10x_", "sNuc.10x_", labels[[barcode_col]])
+
+# Check the barcodes match before adding anything
+head(colnames(seurat_obj))
+head(labels[[barcode_col]])
+sum(colnames(seurat_obj) %in% labels[[barcode_col]])   # should be close to ncol(seurat_obj)
+ncol(seurat_obj)
+
+# Add the labels, matched by barcode. Cells missing from the file get NA.
+seurat_obj$cell_type <- labels[[label_col]][match(colnames(seurat_obj), labels[[barcode_col]])]
+
+table(seurat_obj$cell_type, seurat_obj$orig.ident, useNA = "ifany")
+```
+
+```{r anonymize}
+# Your fixed mapping: real protocol -> letter
+mapping <- c(
+  "sNuc.10x"     = "Dataset_A",
+  "sCellDropseq" = "Dataset_B",
+  "DroNcSeq"     = "Dataset_C",
+  "sNucDropseq"  = "Dataset_D"
+)
+
+# Relabel the samples
+seurat_obj$orig.ident <- factor(unname(mapping[as.character(seurat_obj$orig.ident)]),
+                                levels = sort(unname(mapping)))
+
+# Replace the barcodes with generic IDs, e.g. A_00001
+letter  <- sub("Dataset_", "", as.character(seurat_obj$orig.ident))
+new_ids <- ave(letter, letter, FUN = function(x) sprintf("%s_%05d", x, seq_along(x)))
+seurat_obj <- RenameCells(seurat_obj, new.names = new_ids)
+
+Idents(seurat_obj) <- "orig.ident"
+table(seurat_obj$orig.ident)
+head(colnames(seurat_obj))
+```
+
+```{r depth-vs-genes}
+FeatureScatter(seurat_obj, "nCount_RNA", "nFeature_RNA", group.by = "orig.ident")
+```
+
+```{r mito}
+# The [[ operator can add columns to object metadata. This is a great place to stash QC stats
+seurat_obj[["percent.mt"]] <- PercentageFeatureSet(seurat_obj, pattern = "^mt-")
+
+# Visualize QC metrics as a violin plot
+VlnPlot(seurat_obj, features = c("percent.mt"), ncol = 3)
+```
+
+```{r workflow}
+# Standard workflow on the merged data, with no integration
+seurat_obj <- NormalizeData(seurat_obj)
+seurat_obj <- FindVariableFeatures(seurat_obj, nfeatures = 2000)
+seurat_obj <- ScaleData(seurat_obj)
+seurat_obj <- RunPCA(seurat_obj, npcs = 50, verbose = FALSE)
+ElbowPlot(seurat_obj, ndims = 50)
+
+seurat_obj <- FindNeighbors(seurat_obj, dims = 1:30)
+seurat_obj <- FindClusters(seurat_obj, resolution = 0.5)
+seurat_obj <- RunUMAP(seurat_obj, dims = 1:30)
+
+# FindClusters() sets the identities to the clusters; set them back to the dataset
+Idents(seurat_obj) <- "orig.ident"
+```
+
+```{r umap}
+DimPlot(seurat_obj, group.by = "orig.ident")
+DimPlot(seurat_obj, group.by = "cell_type", label = TRUE)
+```
+
+```{r stress}
+stress_genes <- c("Fos", "Fosb", "Jun", "Junb", "Egr1", "Atf3")
+
+VlnPlot(seurat_obj, features = stress_genes, group.by = "orig.ident")
+sc_only <- subset(seurat_obj, subset = orig.ident == "Dataset_B")
+DotPlot(sc_only, features = stress_genes, group.by = "cell_type") + RotatedAxis()
+```
+
+https://pmc.ncbi.nlm.nih.gov/articles/PMC6317600/
+
+Podocytes are difficult to dissociate due to their unique structure, and the 
+large amount of extracellular matrix surrounding them, which often requires
+very harsh conditions that often also break the cells.
+
+We can see here that single nucleus seems to be much more efficient in capturing
+podocyte populations.
+
+```{r cell-type-table}
+# The labels should have moved with the cells
+table(seurat_obj$cell_type, seurat_obj$orig.ident, useNA = "ifany")
+```
+
+
+```{R}
+saveRDS(seurat_obj, "kidney_sc_sn.rds")
+```

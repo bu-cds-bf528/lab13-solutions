@@ -1,0 +1,350 @@
+---
+title: "Seurat Analysis: Whole Blood Leukocytes"
+author: "BF528"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  data_dir: "/projectnb/bf528/materials/labs/lab13/WB_Lysis_Granulocytes_3p_Introns_8kCells_introns_fc8000/filtered_feature_bc_matrix"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 5)
+```
+
+This analysis follows the standard Seurat workflow on whole blood leukocytes.
+Most of the code is given. Your job is to interpret what each step shows.
+
+Each section starts with a general problem that comes up in almost every
+single-cell analysis, lists some common ways to approach it, and then says
+which approach this analysis uses.
+
+Whole blood leukocytes are dominated by neutrophils, which usually make up 50–70%
+of white blood cells, and the 10x summary reports about 83% for this sample.
+Lymphocytes are the next largest group, typically 20–40%: mostly T cells, with
+smaller numbers of B cells and NK cells. Monocytes usually make up 2–10%,
+eosinophils 1–4%, and basophils less than 1%. A whole-blood dataset should
+therefore contain a large neutrophil population alongside T cells, B cells,
+NK cells and monocytes, with eosinophils and basophils rare or absent.
+
+
+```{r libraries}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+set.seed(42)
+```
+
+# Load
+
+**What did the pipeline decide was a cell?**
+
+Cell Ranger does not give you cells. It gives you barcodes, and it decides
+which barcodes contain a cell and which are empty droplets containing only
+background RNA. Every analysis after this point only sees the barcodes it
+called as cells. A cell type the caller missed is invisible downstream, no
+matter how carefully you analyze the rest.
+
+**Possible approaches**
+
+- Use the default cell caller and trust it.
+- Inspect the barcode rank ("knee") plot in the web summary to see where the
+  cutoff fell.
+- Use a different calling method, such as EmptyDrops, which tests each barcode
+  against the background RNA profile.
+- Force a fixed number of cells (`--force-cells`) when you have reason to
+  believe the default missed some.
+
+**In this analysis:** the data were processed with `--force-cells 8000` and
+`--include-introns`. Compare the cellranger commands and web summaries for the
+default and forced runs.
+
+```{r load}
+counts <- Read10X(data.dir = params$data_dir)
+obj <- CreateSeuratObject(counts = counts, project = "WB_leukocytes")
+obj
+```
+
+# QC
+
+**Which barcodes are healthy cells?**
+
+Even after cell calling, some barcodes are empty droplets, damaged or dying
+cells, or doublets. Forcing more cells makes this worse, because it also pulls
+in barcodes the default caller rejected for good reasons. The difficulty is
+that some real cell types naturally have few genes or high mitochondrial
+content, and look like low-quality cells by these measures.
+
+**Possible approaches**
+
+- Fixed cutoffs on genes detected, total counts and mitochondrial percentage
+  (for example, the Seurat tutorial's values).
+- Cutoffs set from the data, such as a number of median absolute deviations
+  (MADs) from the median, per sample.
+- Cutoffs set per cell type or per cluster, so cell types with naturally
+  different metrics are not judged against each other.
+- Flag cells rather than remove them, look at what each cutoff would remove,
+  and then decide.
+
+**In this analysis:** a permissive filter removes only near-empty barcodes
+(100 genes or fewer) and extreme counts.
+
+```{r qc}
+obj[["percent.mt"]] <- PercentageFeatureSet(obj, pattern = "^MT-")
+summary(obj[[]])
+```
+
+```{r qc-plots, fig.height=4}
+VlnPlot(obj, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
+```
+
+```{r filter}
+obj <- subset(obj, subset = nFeature_RNA > 100 & nCount_RNA < 40000)
+obj
+```
+
+# Normalize, variable features, scale
+
+**Cells were sequenced to different depths.**
+
+A cell with twice as many counts is not expressing twice as much of every
+gene; it was captured or sequenced more deeply. Comparing raw counts between
+cells mostly compares depth.
+
+**Possible approaches**
+
+- Scale each cell to the same total and log-transform (`LogNormalize`, used
+  here).
+- Model counts with a regularized regression on depth (`SCTransform`).
+- Use methods that handle depth inside the model (for example scVI).
+
+**In this analysis:** `LogNormalize` with a scale factor of 10,000, 2,000
+variable genes, and all genes scaled.
+
+```{r normalize}
+obj <- NormalizeData(obj, normalization.method = "LogNormalize", scale.factor = 10000)
+obj <- FindVariableFeatures(obj, selection.method = "vst", nfeatures = 2000)
+obj <- ScaleData(obj, features = rownames(obj))
+```
+
+# PCA
+
+**How many dimensions carry real signal?**
+
+PCA compresses thousands of genes into a few dozen components. Too few
+components can merge distinct cell types; too many add noise. There is no
+test that gives the right number.
+
+**Possible approaches**
+
+- Read the elbow plot and choose where the curve flattens.
+- Look at the genes driving each component (`DimHeatmap`) and stop when they
+  stop making biological sense.
+- Choose a generous number; downstream steps are often fairly robust to extra
+  components.
+
+**In this analysis:** 50 components.
+
+```{r pca}
+obj <- RunPCA(obj, verbose = FALSE)
+```
+
+```{r pca-plots, fig.height=4}
+DimPlot(obj, reduction = "pca")
+ElbowPlot(obj, ndims = 50)
+```
+
+# Cluster and UMAP
+
+**The problem: is a cluster a cell type, a cell state, or a quality
+artifact?**
+
+Clustering groups cells that look similar. It does not know why they look
+similar. Cells can cluster together because they are the same type, because
+they are in the same state, or because they share a technical feature, such as
+being damaged, having little RNA, or being doublets.
+
+**Possible approaches**
+
+- Overlay QC metrics (genes detected, mitochondrial percentage) on the UMAP
+  and check whether any cluster stands out on them alone.
+- Look at each cluster's marker genes: are they biological genes, or
+  mitochondrial and ribosomal genes?
+- Check how clusters change with the clustering resolution (for example with
+  `clustree`).
+
+**In this analysis:** 50 dimensions and Seurat's default resolution. The
+mitochondrial percentage is overlaid on the UMAP.
+
+```{r cluster}
+obj <- FindNeighbors(obj, dims = 1:50)
+obj <- FindClusters(obj)
+obj <- RunUMAP(obj, dims = 1:50)
+```
+
+```{r umap}
+DimPlot(obj, reduction = "umap", label = TRUE)
+```
+
+# Markers
+
+**How do we know what's there if we aren't a domain expert?**
+
+Marker genes tell you what distinguishes each cluster, but only if you know
+what those genes mean. Recognizing a neutrophil, an activated T cell or an
+interferon response from a gene list takes immunology knowledge most analysts
+don't have for every tissue they work on.
+
+**Possible approaches**
+
+- Compare markers against known marker lists from the literature or databases
+  (for example PanglaoDB or CellMarker).
+- Read papers on the tissue and check which genes they use to define each cell
+  type.
+- Use a reference dataset to label cells automatically (next section).
+- Ask a domain expert to review your annotations.
+
+**In this analysis:** markers for every cluster, with the top 10 per cluster
+by fold change.
+
+```{r markers}
+markers <- FindAllMarkers(obj)
+top_markers <- markers %>%
+  group_by(cluster) %>%
+  filter(avg_log2FC > 1) %>%
+  slice_head(n = 10)
+top_markers
+```
+
+```{r marker-heatmap, fig.height=10}
+DoHeatmap(obj, features = top_markers %>% slice_head(n = 5) %>% pull(gene)) +
+  NoLegend()
+```
+
+# Reference-based annotation with SingleR
+
+**How do we know what's there if we aren't a domain expert?**
+
+A reference dataset contains cells or sorted populations that experts have
+already labelled. SingleR compares each of your cells to the reference and
+assigns the most similar label. This brings in expert knowledge you may not
+have, but it also brings in the reference's limits.
+
+**Things a reference cannot do**
+
+- It can only assign labels it contains. A cell type missing from the
+  reference gets the closest available label.
+- Its labels carry the context of how the reference cells were collected, not
+  only what they are.
+- It always gives an answer, even for empty droplets or damaged cells.
+
+**In this analysis:** the Monaco immune reference (sorted human immune cell
+populations), with its broad labels.
+
+```{r singler}
+library(celldex)
+library(SingleR)
+
+
+ref.data <- MonacoImmuneData()   # given
+
+test_data <- GetAssayData(obj, layer = "data")
+predictions <- SingleR(test = test_data, ref = ref.data, labels = ref.data$label.main)
+obj$cell_predictions <- predictions$labels
+```
+
+```{r singler-umap}
+DimPlot(obj, reduction = "umap", group.by = "cell_predictions", label = TRUE)
+```
+
+```{r singler-table}
+table(obj@meta.data$cell_predictions)
+```
+
+Compare these proportions with the 10x summary for this sample.
+
+Now look at the QC metrics by label. Does any label stand out?
+
+```{r singler-qc}
+VlnPlot(obj, features = c("percent.mt", "nFeature_RNA"), group.by = "cell_predictions", pt.size = 0)
+```
+
+
+# Finer labels
+
+**Multiple cell clusters appear to be one main type**
+
+As we talked about, there's a wide variety of cell subtypes and cells are 
+usually on a continuous spectrum of expression.  
+
+**Possible approaches**
+
+- Use a reference dataset with finer labels
+- Find subtype specific gene markers and see if they separate in your clusters
+
+**In this analysis:** the Monaco fine labels.
+
+
+```{r singler-fine}
+test_data <- GetAssayData(obj, layer = "data")
+predictions <- SingleR(test = test_data, ref = ref.data, labels = ref.data$label.fine)
+obj$fine_cell_predictions <- predictions$labels
+```
+
+```{r singler-fine-plots}
+DimPlot(obj, reduction = "umap", group.by = "fine_cell_predictions")
+table(obj$fine_cell_predictions)
+```
+
+Given the size of our dataset, we probably would not trust these fine labels
+without individually inspecting each one. If we wanted to build confidence in them,
+we'd need to find some of their unique marker genes, visualize them, and show that
+our populations also have these differences. 
+# Your turn: identify the neutrophil subclusters
+
+**This section is yours to complete.** Clusters 0, 1, 2, 3 and 6 all appear to
+be neutrophils. Your task is to decide what each one represents: a distinct
+biological state, a different stage of maturation, or a difference in cell
+quality.
+
+The plots below are a starting point. They show cell quality (mitochondrial
+percentage and total counts) on the UMAP, and three neutrophil markers by
+cluster. **Add your own code chunks at the end of this section** for any other
+plots or tables you need, then answer the Part 4 questions in your worksheet,
+citing the plots you made.
+
+Useful functions: `VlnPlot()`, `FeaturePlot()`, `DotPlot()`, `FindMarkers()`.
+Useful genes: see the hints in Part 4 of the worksheet.
+
+```{r subcluster-qc}
+obj$log10_counts <- log10(obj$nCount_RNA)
+FeaturePlot(obj, features = c("percent.mt", "log10_counts"), label = TRUE, order = TRUE)
+```
+
+
+```{r your-code-1}
+# Add your code here. Add more chunks below as needed.
+
+VlnPlot(obj, features = c('FCGR3B', 'CXCR1', 'CXCR2', 'MME', 'CEACAM8', "IFITM2"))
+```
+```{r}
+VlnPlot(obj, features = c("percent.mt", "nFeature_RNA"), pt.size = 0)
+```
+0 is potentially an artifact due to high mt% along with low unique numbers of genes.
+It does express one of the classical neutrophil markers FCGR3B, but lacks expression
+of the others. 
+
+1, 2, 3 seem to be neutrophils in different stages (could do pseudotime or RNA velocity)
+Could also comb much more thoroughly through marker genes of distinct stages. They
+all express the canonical markers of neutrophils. 
+
+6 represent immature neutrophils (CEACAM8). We could probably also look for
+mki67 and stmn1 expression to see if they are profilerating. 
+
+
+```{r session}
+sessionInfo()
+```
